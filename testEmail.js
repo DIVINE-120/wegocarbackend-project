@@ -13,7 +13,7 @@ async function test() {
 
     const mailOptions = {
       from: `"Test" <${process.env.EMAIL_USER}>`,
-      to: "bydivine45@.com",
+     to: "bydivine45@gmail.com",
       subject: "Test Email",
       text: "This is a test email from Nodemailer"
     };

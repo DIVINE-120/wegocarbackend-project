@@ -1,128 +1,186 @@
 const bcrypt = require('bcryptjs');
-const jwt = require('jsonwebtoken');
-const db = require('../config/db'); // MySQL connection
+const db = require('../config/db');
+const fs = require('fs');
+const crypto = require('crypto');
 const nodemailer = require('nodemailer');
-require('dotenv').config();
-const { OAuth2Client } = require('google-auth-library');
+const jwt = require("jsonwebtoken");
+// Email transporter
+const transporter = nodemailer.createTransport({
+  service: 'gmail',
+  auth: {
+    user: process.env.EMAIL_USER,
+    pass: process.env.EMAIL_PASS
+  }
+});
 
-const client = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 
-// Helper: send email
-const sendEmail = async (to, subject, text, html) => {
-  const transporter = nodemailer.createTransport({
-    service: 'gmail',
-    auth: {
-      user: process.env.EMAIL_USER,
-      pass: process.env.EMAIL_PASS
-    }
-  });
+transporter.verify((err, success) => {
+  if (err) console.error('❌ Email transporter error:', err);
+  else console.log('✅ Email transporter is ready');
+});
 
-  return transporter.sendMail({
-    from: `"WeGo Car" <${process.env.EMAIL_USER}>`,
-    to,
-    subject,
-    text,
-    html
-  });
-};
-// ============================
-// REGISTER USER
-// ============================
+// REGISTER
 exports.registerUser = async (req, res) => {
   try {
-    const {
-      name,
-      email,
-      phone,
-      password,
-      role = 'user',
-      id_number,
-      license_number
-    } = req.body || {}; // default empty object
+    const { name, email, phone, password, role } = req.body; // role from request
+    const idDocument = req.files?.id_document?.[0];
+    const driverLicense = req.files?.driver_license?.[0];
 
-    if (!name || !email || !phone || !password) {
-      return res.status(400).json({ message: 'Missing required fields' });
+    // Validate required files
+    if (!idDocument || !driverLicense) {
+      return res.status(400).json({ message: 'ID Document and Driver License are required' });
     }
-
-    // Format phone (optional)
-    let formattedPhone = phone;
-    if (!phone.startsWith('+250') && phone.length === 10 && phone.startsWith('0')) {
-      formattedPhone = '+250' + phone.slice(1);
-    }
-
-    // Check if email exists
-    const [existingEmail] = await db.promise().query('SELECT * FROM users WHERE email = ?', [email]);
-    if (existingEmail.length > 0) return res.status(400).json({ message: 'Email already registered' });
-
-    // Check if phone exists
-    const [existingPhone] = await db.promise().query('SELECT * FROM users WHERE phone = ?', [formattedPhone]);
-    if (existingPhone.length > 0) return res.status(400).json({ message: 'Phone number already registered' });
 
     // Hash password
     const hashedPassword = await bcrypt.hash(password, 10);
 
-    // Insert user
-    const [result] = await db.promise().query(
-      `INSERT INTO users (name, email, phone, password, role, id_number, license_number)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      [name, email, formattedPhone, hashedPassword, role, id_number, license_number]
-    );
+    // Only allow 'user' or 'admin' roles
+    let userRole = 'user'; // default
+    if (role && role.toLowerCase() === 'admin') userRole = 'admin';
 
-    // Send welcome email (optional)
-    try {
-      await sendEmail(
-        email,
-        'Welcome to WeGo Car🚗',
-        `Hello ${name}, your account has been successfully created!`,
-        `<p>Hello <b>${name}</b>,</p><p>Your account has been successfully created!</p>`
-      );
-    } catch (emailErr) {
-      console.error('Email failed:', emailErr);
-    }
+    // Insert user into DB
+    const sql = `
+      INSERT INTO users 
+      (name, email, phone, password, role, id_document, driver_license) 
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `;
 
-    res.status(201).json({
-      message: 'User registered successfully',
-      user: { id: result.insertId, name, email, phone: formattedPhone, role }
+    const values = [
+      name,
+      email,
+      phone,
+      hashedPassword,
+      userRole,
+      idDocument.filename,
+      driverLicense.filename
+    ];
+
+    db.query(sql, values, async (err, result) => {
+      if (err) return res.status(500).json({ message: 'Database error', error: err });
+
+      // Send welcome email
+       try {
+        await transporter.sendMail({
+          from: process.env.EMAIL_USER,
+          to: email,
+          subject: 'Welcome to WeGoCar – Registration Successful',
+          text: `Hello ${name},
+
+Thank you for registering with WeGoCar.Your account has been successfully created, and you can now access all our services, 
+including vehicle bookings, driver assistance, and more.
+If you have any questions or need support, please contact our customer service team anytime.
+Welcome to the WeGoCar family!
+Best regards,
+WeGoCar Support Team`
+        });
+
+        return res.json({
+          message: 'User registered successfully',
+          role: userRole,
+          emailStatus: 'Sent'
+        });
+      } catch (emailErr) {
+        console.error(emailErr);
+
+        return res.json({
+          message: 'User registered successfully',
+          role: userRole,
+          emailStatus: 'Failed'
+        });
+      }
     });
 
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ message: 'Server error', error: err.message });
+  } catch (error) {
+    console.error(error);
+    return res.status(500).json({ message: 'Server error' });
   }
 };
 
-// ============================
-// LOGIN USER
-// ============================
+// LOGIN/////////////////////
+//////////////////////////////
+// LOGIN
 exports.loginUser = async (req, res) => {
   try {
     const { email, password } = req.body;
 
-    if (!email || !password) return res.status(400).json({ message: 'Email and password required' });
+    const [rows] = await db.promise().query('SELECT * FROM users WHERE email = ?', [email]);
+    if (rows.length === 0) return res.status(400).json({ message: 'Invalid email or password' });
 
-    const [users] = await db.promise().query('SELECT * FROM users WHERE email = ?', [email]);
-    if (users.length === 0) return res.status(404).json({ message: 'User not found' });
+    const user = rows[0];
 
-    const user = users[0];
     const isMatch = await bcrypt.compare(password, user.password);
-    if (!isMatch) return res.status(401).json({ message: 'Invalid password' });
+    if (!isMatch) return res.status(400).json({ message: 'Invalid email or password' });
 
-    // Generate JWT
-    const token = jwt.sign({ id: user.id, email: user.email, role: user.role }, process.env.SECRET_KEY, {
-      expiresIn: '1d'
-    });
+    // Use SECRET_KEY from .env
+    const token = jwt.sign(
+      { id: user.id, email: user.email, role: user.role },
+      process.env.SECRET_KEY,
+      { expiresIn: '1d' }
+    );
 
     res.status(200).json({
       message: 'Login successful',
       token,
-      user: { id: user.id, name: user.name, email: user.email, phone: user.phone, role: user.role }
+      user: { id: user.id, name: user.name, email: user.email, role: user.role }
     });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ message: 'Server error' });
+  }
+};
 
+
+// GET ALL USERS (Admin only)
+exports.getAllUsers = async () => {
+  const [rows] = await db
+    .promise()
+    .query('SELECT id, name, email, phone, role, created_at FROM users ORDER BY id ASC');
+
+  // Ensure created_at is converted to ISO string
+  const users = rows.map(user => ({
+    ...user,
+    created_at: user.created_at ? new Date(user.created_at).toISOString() : null
+  }));
+
+  return users;
+};
+// Promote user to driver
+exports.promoteToDriver = async (req, res) => {
+  try {
+    const userId = req.params.id;
+    await db.promise().query("UPDATE users SET role = 'driver' WHERE id = ?", [userId]);
+    res.json({ message: "User promoted to driver successfully!" });
   } catch (err) {
     console.error(err);
     res.status(500).json({ message: 'Server error', error: err.message });
   }
 };
+
+// Demote driver to user
+exports.demoteUser = async (req, res) => {
+  try {
+    const userId = req.params.id;
+    await db.promise().query("UPDATE users SET role = 'user' WHERE id = ?", [userId]);
+    res.json({ message: "Driver demoted to user successfully!" });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ message: 'Server error', error: err.message });
+  }
+};
+
+// Delete user
+exports.deleteUser = async (req, res) => {
+  try {
+    const userId = req.params.id;
+    await db.promise().query("DELETE FROM users WHERE id = ?", [userId]);
+    // ✅ Always return status 200 for successful delete
+    res.status(200).json({ message: "User deleted successfully!" });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ message: 'Server error', error: err.message });
+  }
+};
+
 
 // ============================
 // FORGOT PASSWORD
@@ -161,6 +219,9 @@ exports.forgotPassword = async (req, res) => {
   }
 };
 
+
+
+// RESET PASSWORD
 // ============================
 // RESET PASSWORD
 // ============================
@@ -186,136 +247,43 @@ exports.resetPassword = async (req, res) => {
     res.status(500).json({ message: 'Server error', error: err.message });
   }
 };
-// ============================
+
 // UPDATE PROFILE
-// ============================
 exports.updateProfile = async (req, res) => {
+  const { name, phone } = req.body;
+  const idDocument = req.files?.id_document?.[0];
+  const driverLicense = req.files?.driver_license?.[0];
+
+  let fields = [];
+  let values = [];
+
+  if (name) { fields.push('name = ?'); values.push(name); }
+  if (phone) { fields.push('phone = ?'); values.push(phone); }
+  if (idDocument) { fields.push('id_document = ?'); values.push(idDocument.filename); }
+  if (driverLicense) { fields.push('driver_license = ?'); values.push(driverLicense.filename); }
+
+  if (fields.length === 0) return res.status(400).json({ message: 'Nothing to update' });
+
+  const sql = `UPDATE users SET ${fields.join(', ')} WHERE id = ?`;
+  values.push(req.user.id); // from auth middleware
+
+  db.query(sql, values, (err) => {
+    if (err) return res.status(500).json({ message: 'Database error', error: err });
+    res.json({ message: 'Profile updated successfully' });
+  });
+};
+////////////
+// controllers/userController.js
+exports.getDrivers = async (req, res) => {
   try {
-    if (!req.body || Object.keys(req.body).length === 0) {
-      return res.status(400).json({ message: 'No data provided' });
-    }
-
-    const { name, phone, id_number, license_number } = req.body;
-    const userId = req.user.id;
-
-    const fields = [];
-    const values = [];
-
-    if (name) { fields.push('name = ?'); values.push(name); }
-    if (phone) { fields.push('phone = ?'); values.push(phone); }
-    if (id_number) { fields.push('id_number = ?'); values.push(id_number); }
-    if (license_number) { fields.push('license_number = ?'); values.push(license_number); }
-
-    if (fields.length === 0) return res.status(400).json({ message: 'Nothing to update' });
-
-    const sql = `UPDATE users SET ${fields.join(', ')} WHERE id = ?`;
-    values.push(userId);
-
-    await db.promise().query(sql, values);
-
-    const [updated] = await db.promise().query(
-      'SELECT id, name, email, phone, role FROM users WHERE id = ?',
-      [userId]
+    const [drivers] = await db.promise().query(
+      "SELECT id, name, email, phone, driver_license FROM users WHERE role = 'driver'"
     );
 
-    res.status(200).json({ message: 'Profile updated successfully', user: updated[0] });
-
+    res.status(200).json({ drivers }); // important: send as { drivers: [...] }
   } catch (err) {
     console.error(err);
-    res.status(500).json({ message: 'Server error', error: err.message });
+    res.status(500).json({ message: "Server error", error: err.message });
   }
 };
 
-// ============================
-// SOCIAL LOGIN (optional)
-// ============================
-exports.socialLogin = async (req, res) => {
-  try {
-    const { email, name, social_id } = req.body || {};
-
-    if (!email || !social_id) {
-      return res.status(400).json({ message: 'Email and social_id are required' });
-    }
-
-    // Check if user exists
-    const [users] = await db.promise().query('SELECT * FROM users WHERE email = ?', [email]);
-    let user;
-
-    if (users.length === 0) {
-      // Register new user if doesn't exist
-      const [result] = await db.promise().query(
-        'INSERT INTO users (name, email, password, role) VALUES (?, ?, ?, ?)',
-        [name || 'Social User', email, null, 'user']
-      );
-      user = { id: result.insertId, name: name || 'Social User', email, role: 'user' };
-    } else {
-      user = users[0];
-    }
-
-    // Generate JWT token
-    const token = jwt.sign(
-      { id: user.id, email: user.email, role: user.role },
-      process.env.SECRET_KEY,
-      { expiresIn: '1d' }
-    );
-
-    res.status(200).json({
-      message: 'Social login successful',
-      token,
-      user: { id: user.id, name: user.name, email: user.email, role: user.role }
-    });
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ message: 'Server error', error: err.message });
-  }
-};
-// ============================
-// SOCIAL LOGIN (Google)
-// ============================
-exports.socialLogin = async (req, res) => {
-  try {
-    const { id_token } = req.body;
-    if (!id_token) return res.status(400).json({ message: 'ID token required' });
-
-    // Verify token with Google
-    const ticket = await client.verifyIdToken({
-      idToken: id_token,
-      audience: process.env.GOOGLE_CLIENT_ID
-    });
-
-    const payload = ticket.getPayload();
-    const { email, name, sub: social_id } = payload;
-
-    if (!email) return res.status(400).json({ message: 'Google token has no email' });
-
-    // Check if user already exists
-    const [users] = await db.promise().query('SELECT * FROM users WHERE social_id = ? OR email = ?', [social_id, email]);
-
-    let user;
-    if (users.length > 0) {
-      user = users[0]; // existing user
-    } else {
-      // Create new user
-      const [result] = await db.promise().query(
-        'INSERT INTO users (name, email, role, social_id) VALUES (?, ?, ?, ?)',
-        [name, email, 'user', social_id]
-      );
-      user = { id: result.insertId, name, email, role: 'user', social_id };
-    }
-
-    // Generate JWT
-    const token = jwt.sign({ id: user.id, email: user.email, role: user.role }, process.env.SECRET_KEY, {
-      expiresIn: '1d'
-    });
-
-    res.status(200).json({
-      message: 'Google login successful',
-      token,
-      user: { id: user.id, name: user.name, email: user.email, role: user.role }
-    });
-
-  } catch (err) {
-    console.error('Google login failed:', err);
-    res.status(500).json({ message: 'Google login failed', error: err.message });
-  }
-};
