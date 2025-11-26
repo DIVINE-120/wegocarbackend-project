@@ -20,9 +20,10 @@ transporter.verify((err, success) => {
 });
 
 // REGISTER
+
 exports.registerUser = async (req, res) => {
   try {
-    const { name, email, phone, password, role } = req.body; // role from request
+    const { name, email, phone, password, role } = req.body;
     const idDocument = req.files?.id_document?.[0];
     const driverLicense = req.files?.driver_license?.[0];
 
@@ -56,19 +57,35 @@ exports.registerUser = async (req, res) => {
     ];
 
     db.query(sql, values, async (err, result) => {
-      if (err) return res.status(500).json({ message: 'Database error', error: err });
+      if (err) {
+        console.error(err);
+        return res.status(500).json({ message: 'Database error', error: err });
+      }
 
-      // Send welcome email
-       try {
+      // Create JWT token for newly registered user
+      const token = jwt.sign(
+        {
+          id: result.insertId,
+          email,
+          role: userRole
+        },
+        process.env.SECRET_KEY,
+        { expiresIn: '1d' }
+      );
+
+      // Try sending email
+      try {
         await transporter.sendMail({
           from: process.env.EMAIL_USER,
           to: email,
-          subject: 'Welcome to WeGoCar – Registration Successful',
+          subject: 'Welcome to WeGoCar! 🚗 Registration Successful',
           text: `Hello ${name},
 
-Thank you for registering with WeGoCar.Your account has been successfully created, and you can now access all our services, 
-including vehicle bookings, driver assistance, and more.
-If you have any questions or need support, please contact our customer service team anytime.
+Thank you for registering with WeGoCar 🚗.
+Your account has been successfully created and you can now access all our services.
+
+If you have any questions, feel free to contact our team.
+
 Welcome to the WeGoCar family!
 Best regards,
 WeGoCar Support Team`
@@ -77,15 +94,32 @@ WeGoCar Support Team`
         return res.json({
           message: 'User registered successfully',
           role: userRole,
-          emailStatus: 'Sent'
+          emailStatus: 'Sent',
+          token,
+          user: {
+            id: result.insertId,
+            name,
+            email,
+            phone,
+            role: userRole
+          }
         });
+
       } catch (emailErr) {
         console.error(emailErr);
 
         return res.json({
           message: 'User registered successfully',
           role: userRole,
-          emailStatus: 'Failed'
+          emailStatus: 'Failed',
+          token,
+          user: {
+            id: result.insertId,
+            name,
+            email,
+            phone,
+            role: userRole
+          }
         });
       }
     });
@@ -145,28 +179,108 @@ exports.getAllUsers = async () => {
   return users;
 };
 // Promote user to driver
+
+////////////////////////////////////
+////////PROMOTE TO DRIVERS
 exports.promoteToDriver = async (req, res) => {
   try {
     const userId = req.params.id;
-    await db.promise().query("UPDATE users SET role = 'driver' WHERE id = ?", [userId]);
+
+    // 1. Update role in users table
+    await db.promise().query(
+      "UPDATE users SET role = 'driver' WHERE id = ?",
+      [userId]
+    );
+
+    // 2. Check if driver already exists
+    const [exists] = await db.promise().query(
+      "SELECT * FROM drivers WHERE user_id = ?",
+      [userId]
+    );
+
+    // 3. If driver does not exist, insert into drivers table
+    if (exists.length === 0) {
+      await db.promise().query(
+        "INSERT INTO drivers (user_id, experience_years, license_number, status) VALUES (?, 0, '', 'active')",
+        [userId]
+      );
+    }
+
     res.json({ message: "User promoted to driver successfully!" });
+
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ message: "Server error", error: err.message });
+  }
+};
+/////////////////////////////////
+///////////////////////////////////
+exports.demoteUser = async (req, res) => {
+  try {
+    const userId = req.params.id;
+
+    // 1. Update role
+    await db.promise().query(
+      "UPDATE users SET role = 'user' WHERE id = ?",
+      [userId]
+    );
+
+    // 2. Remove from drivers table
+    await db.promise().query(
+      "DELETE FROM drivers WHERE user_id = ?",
+      [userId]
+    );
+
+    res.json({ message: "Driver demoted to user successfully!" });
+
   } catch (err) {
     console.error(err);
     res.status(500).json({ message: 'Server error', error: err.message });
   }
 };
 
-// Demote driver to user
-exports.demoteUser = async (req, res) => {
+exports.updateDriver = async (req, res) => {
+  const driverId = req.params.id; // from URL
+  const { experience_years, license_number, status } = req.body;
+  const photo = req.file ? req.file.filename : null;
+
   try {
-    const userId = req.params.id;
-    await db.promise().query("UPDATE users SET role = 'user' WHERE id = ?", [userId]);
-    res.json({ message: "Driver demoted to user successfully!" });
+    // Build SQL query dynamically
+    let sql = "UPDATE drivers SET experience_years = ?, license_number = ?, status = ?";
+    let values = [experience_years, license_number, status];
+
+    if (photo) {
+      sql += ", photo = ?";
+      values.push(photo);
+    }
+
+    sql += " WHERE user_id = ?";
+    values.push(driverId);
+
+    await db.promise().query(sql, values);
+
+    // Fetch updated driver info
+    const [updatedRows] = await db.promise().query(
+      `SELECT u.id, u.name, d.photo, d.experience_years, d.license_number, d.status
+       FROM users u
+       LEFT JOIN drivers d ON u.id = d.user_id
+       WHERE u.id = ?`,
+      [driverId]
+    );
+
+    res.status(200).json({
+      message: "Driver updated successfully!",
+      updatedDriver: updatedRows[0]
+    });
+
   } catch (err) {
     console.error(err);
-    res.status(500).json({ message: 'Server error', error: err.message });
+    res.status(500).json({ message: "Server error", error: err.message });
   }
 };
+
+
+
 
 // Delete user
 exports.deleteUser = async (req, res) => {
@@ -277,13 +391,17 @@ exports.updateProfile = async (req, res) => {
 exports.getDrivers = async (req, res) => {
   try {
     const [drivers] = await db.promise().query(
-      "SELECT id, name, email, phone, driver_license FROM users WHERE role = 'driver'"
+      `SELECT u.id, u.name, d.photo, d.experience_years, d.license_number, d.status
+       FROM users u
+       LEFT JOIN drivers d ON u.id = d.user_id
+       WHERE u.role = 'driver'`
     );
 
-    res.status(200).json({ drivers }); // important: send as { drivers: [...] }
+    res.status(200).json(drivers); // frontend expects array directly
   } catch (err) {
     console.error(err);
     res.status(500).json({ message: "Server error", error: err.message });
   }
 };
+
 

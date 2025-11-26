@@ -1,67 +1,104 @@
-const db = require('../config/db'); // MySQL connection
-const transporter = require('../config/email'); // Nodemailer transporter
+const db = require('../config/db');
 
-// Helper to send email
-const sendEmail = async (to, subject, text, html) => {
-  await transporter.sendMail({ from: process.env.EMAIL_USER, to, subject, text, html });
-};
+// Create a new booking
+exports.createBooking = (req, res) => {
+  let {
+    user_id,
+    vehicle_id,
+    driver_id,
+    type,
+    pickup_location,
+    dropoff_location,
+    start_datetime,
+    end_datetime,
+    duration_hours,
+    price,
+    extras
+  } = req.body;
 
-// ============================
-// CREATE BOOKING
-// ============================
-const createBooking = async (req, res) => {
-};
-
-// ============================
-// ASSIGN DRIVER (ADMIN ONLY)
-// ============================
-const assignDriver = async (req, res) => {
-  try {
-    const { booking_id, driver_id } = req.body;
-
-    if (!booking_id || !driver_id) return res.status(400).json({ message: 'Booking ID and Driver ID are required' });
-    if (req.user.role !== 'admin') return res.status(403).json({ message: 'Admins only' });
-
-    const [bookings] = await db.promise().query(`SELECT * FROM bookings WHERE id = ?`, [booking_id]);
-    if (bookings.length === 0) return res.status(404).json({ message: 'Booking not found' });
-
-    const [drivers] = await db.promise().query(`SELECT * FROM drivers WHERE id = ? AND status = 'active'`, [driver_id]);
-    if (drivers.length === 0) return res.status(400).json({ message: 'Driver not available' });
-
-    await db.promise().query(`UPDATE bookings SET driver_id = ? WHERE id = ?`, [driver_id, booking_id]);
-    await db.promise().query(`UPDATE drivers SET status = 'unavailable' WHERE id = ?`, [driver_id]);
-
-    res.json({ message: `Driver ${driver_id} assigned to booking ${booking_id}` });
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ message: 'Server error', error: err.message });
+  if (!user_id || !vehicle_id || !type || !pickup_location || !dropoff_location || !start_datetime || !end_datetime || !price) {
+    return res.status(400).json({ message: 'Please fill all required fields!' });
   }
+
+  driver_id = driver_id || null;
+
+  const sql = `
+    INSERT INTO bookings
+    (user_id, vehicle_id, driver_id, type, pickup_location, dropoff_location, start_datetime, end_datetime, duration_hours, price, extras)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `;
+
+  db.query(sql, [user_id, vehicle_id, driver_id, type, pickup_location, dropoff_location, start_datetime, end_datetime, duration_hours, price, extras], (err, result) => {
+    if (err) {
+      console.error("DB ERROR:", err);
+      return res.status(500).json({ message: 'Database error', error: err });
+    }
+    res.status(201).json({ message: 'Booking created successfully', bookingId: result.insertId });
+  });
 };
 
-// ============================
-// CANCEL BOOKING
-// ============================
-const cancelBooking = async (req, res) => {
-  
+// Get all bookings
+exports.getAllBookings = (req, res) => {
+  const sql = `
+    SELECT b.*, u.name AS user_name, v.model AS vehicle_model, d.name AS driver_name
+    FROM bookings b
+    JOIN users u ON b.user_id = u.id
+    JOIN vehicles v ON b.vehicle_id = v.id
+    LEFT JOIN users d ON b.driver_id = d.id
+  `;
+  db.query(sql, (err, results) => {
+    if (err) return res.status(500).json({ message: 'Database error', error: err });
+    res.json(results);
+  });
 };
 
-// ============================
-// OTHER FUNCTIONS
-// ============================
-const getBookingById = async (req, res) => { /* ... */ };
-const getAllBookings = async (req, res) => { /* ... */ };
-const getAllBookingsAdmin = async (req, res) => { /* ... */ };
-const rescheduleBooking = async (req, res) => { /* ... */ };
+// Get booking by ID
+exports.getBookingById = (req, res) => {
+  const { id } = req.params;
+  const sql = `SELECT * FROM bookings WHERE id = ?`;
+  db.query(sql, [id], (err, result) => {
+    if (err) return res.status(500).json({ message: 'Database error', error: err });
+    if (result.length === 0) return res.status(404).json({ message: 'Booking not found' });
+    res.json(result[0]);
+  });
+};
 
-// ============================
-// EXPORT ALL FUNCTIONS
-// ============================
-module.exports = {
-  createBooking,
-  assignDriver,
-  cancelBooking,
-  getBookingById,
-  getAllBookings,
-  getAllBookingsAdmin,
-  rescheduleBooking
+// Update booking
+exports.updateBooking = (req, res) => {
+  let {
+    user_id,
+    vehicle_id,
+    driver_id,
+    type,
+    pickup_location,
+    dropoff_location,
+    start_datetime,
+    end_datetime,
+    duration_hours,
+    price,
+    extras
+  } = req.body;
+
+  driver_id = driver_id || null;
+
+  const { id } = req.params;
+  const sql = `
+    UPDATE bookings
+    SET user_id=?, vehicle_id=?, driver_id=?, type=?, pickup_location=?, dropoff_location=?, start_datetime=?, end_datetime=?, duration_hours=?, price=?, extras=?
+    WHERE id=?
+  `;
+  db.query(sql, [user_id, vehicle_id, driver_id, type, pickup_location, dropoff_location, start_datetime, end_datetime, duration_hours, price, extras, id], (err, result) => {
+    if (err) return res.status(500).json({ message: 'Database error', error: err });
+    res.json({ message: 'Booking updated successfully' });
+  });
+};
+
+// Delete booking
+exports.deleteBooking = (req, res) => {
+  const { id } = req.params;
+  const sql = `DELETE FROM bookings WHERE id = ?`;
+  db.query(sql, [id], (err, result) => {
+    if (err) return res.status(500).json({ message: 'Database error', error: err });
+    res.json({ message: 'Booking deleted successfully' });
+  });
 };

@@ -1,8 +1,8 @@
 const express = require('express');
 const router = express.Router();
 const userController = require('../controllers/userController');
-const auth = require('../middleware/auth'); // JWT middleware
-const adminAuth = require('../middleware/adminAuth'); // Admin-only middleware
+const auth = require('../middleware/auth');
+const adminAuth = require('../middleware/adminAuth'); 
 const upload = require('../middleware/upload');
 
 // User registration with file uploads
@@ -50,6 +50,16 @@ router.get('/dashboard', auth, (req, res) => {
     user: req.user
   });
 });
+
+// Update driver (admin only)
+router.put(
+  '/drivers/update/:id',
+  auth,
+  adminAuth,
+  upload.single('photo'), // photo upload
+  userController.updateDriver
+);
+
 
 // ===========================
 // Admin-only route: get all users
